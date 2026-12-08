@@ -34,6 +34,13 @@ def finish_event(reason: str = "tool_calls") -> bytes:
     )
 
 
+def content_event(text: str) -> bytes:
+    """delta.content 正文事件（可任意切分 marker 的载体）。"""
+    return sse_event(
+        {"choices": [{"index": 0, "delta": {"content": text}}]}
+    )
+
+
 DONE = b"data: [DONE]\n\n"
 
 

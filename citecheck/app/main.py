@@ -1,165 +1,105 @@
-"""引文核对服务（FastAPI）。
+"""教材引文核对与出稿服务（FastAPI）。
 
-POST /verify 接收 OpenAI Chat Completions 单 choice 的 SSE 字节流
-（请求体即原始 SSE，可在任意字节处切分），按 index 增量还原交错的
-cite tool_call，逐条与本地教材原文核对。
+- ``POST /verify``：接收 OpenAI Chat Completions 单 choice 的 SSE 字节流
+  （请求体即原始 SSE，可在任意字节处切分），按 index 增量还原交错的
+  cite tool_call，逐条与本地教材原文逐码点核对。
+- ``POST /draft``：同样接收单 choice SSE，额外把 ``delta.content`` 中的
+  ``[[段号]]`` 跨事件改写为按首次引用次序编号的 Markdown 脚注。仅当收到
+  ``tool_calls`` 结束原因与 ``[DONE]``，且每个引用段号都有按 /verify
+  规则核对一致的 cite 调用时才交付整稿；完整流缺证则列出缺证段号，
+  流截断则回报待核。响应头给出正文+稿件实际写盘的总字节数。
 """
 from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Callable
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
-from .args_parser import ArgumentsError, IncrementalArgumentsParser
-from .compare import compare_quote
+from .collector import CallCollector
 from .config import Settings, get_settings
-from .quote_sink import QuoteBufferOverflow, QuoteSink
+from .draft import DraftStaging, MarkerRewriter
 from .sse_parser import IncrementalSSEParser, SSEEventTooLarge
-from .textbook import is_known_sid, segment_path
 
 
-@dataclass
-class CallState:
-    index: int
-    parser: Optional[IncrementalArgumentsParser] = None
-    sink: Optional[QuoteSink] = None
-    sink_path: Optional[str] = None
-    error: Optional[str] = None          # 该条自身的参数/缓冲错误，只退该条
-    bytes_written: int = 0
+def _staging_headers(settings: Settings, usage) -> dict[str, str]:
+    """出稿暂存写盘字节响应头：主头为正文+稿件总计，另有分项头。"""
+    return {
+        "X-Staged-Bytes-Written": str(usage.total_bytes_written),
+        "X-Staged-Total-Bytes-Written": str(usage.total_bytes_written),
+        "X-Staged-Body-Bytes-Written": str(usage.body_bytes_written),
+        "X-Staged-Draft-Bytes-Written": str(usage.draft_bytes_written),
+        "X-Staged-Memory-Limit": str(settings.max_draft_buffer_bytes),
+    }
 
 
-@dataclass
-class BatchState:
-    calls: dict[int, CallState] = field(default_factory=dict)
-    finish_reason: Optional[str] = None
-    done_marker: bool = False
-    stream_error: Optional[str] = None
+def _finish_reason_reason(done_marker: bool, finish_reason: str | None) -> str:
+    """与 /verify 一致的截断原因措辞。"""
+    if not done_marker:
+        return "stream_truncated"
+    return f"unexpected_finish_reason: {finish_reason!r}"
+
+
+def _feed_content(
+    payload: dict, staging: DraftStaging, rewriter: MarkerRewriter
+) -> None:
+    """把一个事件里的 delta.content 同时写入正文暂存并喂给标记改写器。"""
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return
+    choice = choices[0]  # 单 choice 流
+    if not isinstance(choice, dict):
+        return
+    delta = choice.get("delta")
+    if not isinstance(delta, dict):
+        return
+    content = delta.get("content")
+    if isinstance(content, str) and content:
+        # 正文照录（含 [[段号]] 原样），稿件侧由 rewriter 产出改写结果
+        staging.append_body_text(content)
+        rewriter.feed(content)
 
 
 def _build_app(settings: Settings) -> FastAPI:
-    app = FastAPI(title="citecheck", version="1.0.0")
+    app = FastAPI(title="citecheck", version="1.1.0")
 
     def ensure_dirs() -> None:
         settings.quote_dir.mkdir(parents=True, exist_ok=True)
         if not settings.textbook_dir.is_dir():
             raise RuntimeError(f"textbook dir not found: {settings.textbook_dir}")
 
-    def make_sink(call: CallState) -> QuoteSink:
-        # 同一条引文无论分多少片段，都写入同一个暂存文件
-        if call.sink is None:
-            name = f"quote-{uuid.uuid4().hex}.txt"
-            path = settings.quote_dir / name
-            call.sink_path = str(path)
-            call.sink = QuoteSink(path, settings.max_quote_buffer_bytes)
-        return call.sink
-
-    def handle_chunk(batch: BatchState, raw: bytes) -> None:
-        try:
-            payload = json.loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError) as exc:
-            raise ValueError(f"event data is not valid JSON: {exc}") from exc
-
-        choices = payload.get("choices")
-        if not isinstance(choices, list) or not choices:
-            return
-        choice = choices[0]  # 单 choice 流，其余 choice 忽略
-
-        delta = choice.get("delta") or {}
-        for tc in delta.get("tool_calls") or []:
-            if not isinstance(tc, dict) or "index" not in tc:
-                continue
-            idx = tc["index"]
-            if not isinstance(idx, int) or isinstance(idx, bool):
-                continue
-            call = batch.calls.get(idx)
-            if call is None:
-                call = CallState(index=idx)
-                batch.calls[idx] = call
-                call.parser = IncrementalArgumentsParser(
-                    sink_factory=lambda c=call: make_sink(c)
-                )
-            fn = tc.get("function") or {}
-            fragment = fn.get("arguments")
-            if isinstance(fragment, str) and fragment and call.error is None:
-                try:
-                    assert call.parser is not None
-                    call.parser.feed(fragment.encode("utf-8"))
-                except ArgumentsError as exc:
-                    call.error = f"invalid_arguments: {exc}"
-                except QuoteBufferOverflow as exc:
-                    call.error = f"quote_buffer_overflow: {exc}"
-
-        reason = choice.get("finish_reason")
-        if reason is not None:
-            batch.finish_reason = reason
-
-    def finalize_call(call: CallState, settings: Settings) -> dict:
-        """一条 tool_call 收尾：落盘、查段号、逐码点核对。"""
-        result: dict = {"index": call.index, "status": "rejected"}
-        if call.sink_path is not None:
-            result["quote_path"] = call.sink_path
-        result["bytes_written_to_disk"] = call.bytes_written
-        result["compared_codepoint_pairs"] = 0
-
-        if call.error is not None:
-            # 出错条目也要关闭已打开的暂存文件，并回报已写盘字节
-            if call.sink is not None and not call.sink.closed:
-                try:
-                    call.bytes_written = call.sink.close()
-                except OSError:
-                    pass
-                result["bytes_written_to_disk"] = call.bytes_written
-            result["error"] = call.error
-            return result
-
-        parser = call.parser
-        assert parser is not None
-        try:
-            parser.finish()
-        except ArgumentsError as exc:
-            result["error"] = f"invalid_arguments: {exc}"
-            return result
-
-        if call.sink is not None:
-            call.bytes_written = call.sink.close()
-        result["bytes_written_to_disk"] = call.bytes_written
-        if parser.sid is None or call.sink is None:
-            result["error"] = "invalid_arguments: missing sid or quote"
-            return result
-
-        sid = parser.sid
-        result["sid"] = sid
-        if not is_known_sid(sid, settings.textbook_dir):
-            # 段号未知：只退该条，其余条目照常核对
-            result["error"] = "unknown_sid"
-            return result
-
-        verdict = compare_quote(
-            Path(call.sink_path),
-            segment_path(sid, settings.textbook_dir),
-            settings,
-        )
-        result["status"] = "verified"
-        result.update(verdict)
-        return result
-
-    async def process_stream(request: Request, settings: Settings) -> JSONResponse:
-        ensure_dirs()
-        batch = BatchState()
+    async def read_sse(request: Request, on_data) -> None:
+        """逐块解析 SSE 并把 data 事件 JSON 交给 on_data；统一异常映射。"""
         sse = IncrementalSSEParser(settings.max_event_bytes)
+        async for chunk in request.stream():
+            for event in sse.feed(chunk):
+                if event[0] == "done":
+                    await on_data(None, done=True)
+                else:
+                    try:
+                        payload = json.loads(event[1].decode("utf-8"))
+                    except (ValueError, UnicodeDecodeError) as exc:
+                        raise ValueError(
+                            f"event data is not valid JSON: {exc}"
+                        ) from exc
+                    await on_data(payload, done=False)
+
+    async def process_verify(request: Request) -> JSONResponse:
+        ensure_dirs()
+        collector = CallCollector(settings)
+        done_marker = False
+
+        async def on_event(payload, done: bool) -> None:
+            nonlocal done_marker
+            if done:
+                done_marker = True
+            else:
+                collector.feed_payload(payload)
+
         try:
-            async for chunk in request.stream():
-                for event in sse.feed(chunk):
-                    if event[0] == "done":
-                        batch.done_marker = True
-                    else:
-                        handle_chunk(batch, event[1])
+            await read_sse(request, on_event)
         except SSEEventTooLarge as exc:
             return JSONResponse(
                 status_code=413,
@@ -172,46 +112,23 @@ def _build_app(settings: Settings) -> FastAPI:
             )
 
         confirmed = (
-            batch.done_marker
-            and batch.finish_reason == "tool_calls"
-            and batch.stream_error is None
+            done_marker
+            and collector.finish_reason == "tool_calls"
         )
 
         if not confirmed:
             # 流截断（缺 [DONE] 或 finish_reason）：整批待核，不做比对结论
-            if batch.stream_error is not None:
-                reason = batch.stream_error
-            elif not batch.done_marker:
-                reason = "stream_truncated"
-            else:
-                reason = f"unexpected_finish_reason: {batch.finish_reason!r}"
-            items = []
-            for idx in sorted(batch.calls):
-                call = batch.calls[idx]
-                if call.sink is not None and not call.sink.closed:
-                    try:
-                        call.bytes_written = call.sink.close()
-                    except OSError:
-                        pass
-                items.append(
-                    {
-                        "index": idx,
-                        "status": "pending",
-                        "quote_path": call.sink_path,
-                        "bytes_written_to_disk": call.bytes_written,
-                        "compared_codepoint_pairs": 0,
-                        "error": call.error,
-                    }
-                )
+            reason = _finish_reason_reason(done_marker, collector.finish_reason)
             return JSONResponse(
                 status_code=200,
-                content={"status": "pending", "reason": reason, "items": items},
+                content={
+                    "status": "pending",
+                    "reason": reason,
+                    "items": collector.pending_items(),
+                },
             )
 
-        items = [
-            finalize_call(batch.calls[idx], settings)
-            for idx in sorted(batch.calls)
-        ]
+        items = collector.finalize_all()
         if not items:
             return JSONResponse(
                 status_code=400,
@@ -224,10 +141,145 @@ def _build_app(settings: Settings) -> FastAPI:
             status_code=200,
             content={
                 "status": "confirmed",
-                "finish_reason": batch.finish_reason,
+                "finish_reason": collector.finish_reason,
                 "items": items,
             },
         )
+
+    async def process_draft(request: Request) -> Response:
+        ensure_dirs()
+        collector = CallCollector(settings)
+        # 正文/稿件暂存复用引文暂存卷（CITECHECK_QUOTE_DIR），与 quote-*.txt 并列
+        body_path = settings.quote_dir / f"draft-body-{uuid.uuid4().hex}.txt"
+        draft_path = settings.quote_dir / f"draft-markdown-{uuid.uuid4().hex}.txt"
+        staging = DraftStaging(
+            body_path, draft_path, settings.max_draft_buffer_bytes
+        )
+        rewriter = MarkerRewriter(staging.append_draft_text)
+        done_marker = False
+
+        async def on_event(payload, done: bool) -> None:
+            nonlocal done_marker
+            if done:
+                done_marker = True
+                return
+            _feed_content(payload, staging, rewriter)
+            collector.feed_payload(payload)
+
+        try:
+            await read_sse(request, on_event)
+        except SSEEventTooLarge as exc:
+            usage = staging.close()
+            collector.close_open_sinks()
+            return JSONResponse(
+                status_code=413,
+                content={"status": "stream_error", "error": f"event_too_large: {exc}"},
+                headers=_staging_headers(settings, usage),
+            )
+        except ValueError as exc:
+            usage = staging.close()
+            collector.close_open_sinks()
+            return JSONResponse(
+                status_code=400,
+                content={"status": "stream_error", "error": str(exc)},
+                headers=_staging_headers(settings, usage),
+            )
+        except Exception as exc:  # 防御性兜底：关闭暂存句柄并返回结构化 500
+            usage = staging.close()
+            collector.close_open_sinks()
+            return JSONResponse(
+                status_code=500,
+                content={"status": "stream_error", "error": f"internal_error: {exc}"},
+                headers=_staging_headers(settings, usage),
+            )
+
+        # 流内标记全部喂完：把流末未闭合候选按原文落进稿件
+        rewriter.finish()
+
+        confirmed = done_marker and collector.finish_reason == "tool_calls"
+        footnotes = rewriter.footnotes()
+        referenced = list(rewriter.order)
+
+        if not confirmed:
+            # 截断（或缺 [DONE] / 结束原因不是 tool_calls）：报待核，
+            # 不做缺证判定，也不交付稿件。
+            reason = _finish_reason_reason(done_marker, collector.finish_reason)
+            items = collector.pending_items()
+            usage = staging.close()
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "status": "pending",
+                    "reason": reason,
+                    "referenced_segments": referenced,
+                    "missing_segments": [],
+                    "footnotes": footnotes,
+                    "markdown": None,
+                    "draft": None,
+                    "citations": items,
+                    "staging": usage.to_dict(),
+                },
+                headers=_staging_headers(settings, usage),
+            )
+
+        # 完整流：按 /verify 同规则收尾全部 cite 调用
+        items = collector.finalize_all()
+        verified_sids = CallCollector.verified_sids(items)
+        missing = [seg for seg in referenced if seg not in verified_sids]
+
+        if missing:
+            # 完整流但缺证：列出缺证段号（保持正文首次引用次序），不交付整稿
+            usage = staging.close()
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "status": "missing_evidence",
+                    "reason": "missing_verified_citations",
+                    "finish_reason": collector.finish_reason,
+                    "referenced_segments": referenced,
+                    "missing_segments": missing,
+                    "footnotes": footnotes,
+                    "markdown": None,
+                    "draft": None,
+                    "citations": items,
+                    "staging": usage.to_dict(),
+                },
+                headers=_staging_headers(settings, usage),
+            )
+
+        # 全部引用段号均有核对一致的 cite：追加脚注定义并交付整稿。
+        # 先补空行，保证脚注定义从行首开始（正文末未必带换行）。
+        if footnotes:
+            staging.append_draft_text("\n\n")
+            for note in footnotes:
+                staging.append_draft_text(f"[^{note['number']}]: {note['sid']}\n")
+        usage = staging.close()
+        markdown = Path(staging.draft_path).read_text(encoding="utf-8")
+
+        payload = {
+            "status": "delivered",
+            "finish_reason": collector.finish_reason,
+            "markdown": markdown,
+            # 字段别名：部分编辑端/调用方按 draft 取成稿
+            "draft": markdown,
+            "footnotes": footnotes,
+            "referenced_segments": referenced,
+            "missing_segments": [],
+            "citations": items,
+            "staging": usage.to_dict(),
+        }
+        headers = _staging_headers(settings, usage)
+
+        # 编辑器可用 Accept: text/markdown 直接取 Markdown 原文；
+        # 默认（JSON / */*）返回带结构化核对结果的 JSON。
+        accept = request.headers.get("accept", "")
+        if "text/markdown" in accept and "application/json" not in accept:
+            return Response(
+                content=markdown,
+                media_type="text/markdown; charset=utf-8",
+                headers=headers,
+            )
+        return JSONResponse(status_code=200, content=payload, headers=headers)
 
     @app.get("/health")
     async def health() -> dict:
@@ -242,7 +294,19 @@ def _build_app(settings: Settings) -> FastAPI:
 
     @app.post("/verify")
     async def verify(request: Request) -> JSONResponse:
-        return await process_stream(request, settings)
+        return await process_verify(request)
+
+    @app.post("/draft", response_model=None)
+    async def draft(request: Request) -> Response:
+        return await process_draft(request)
+
+    # 路径别名：与 /draft 同处理，方便不同网关/调用方习惯
+    app.add_api_route(
+        "/api/draft",
+        draft,
+        methods=["POST"],
+        response_model=None,
+    )
 
     return app
 

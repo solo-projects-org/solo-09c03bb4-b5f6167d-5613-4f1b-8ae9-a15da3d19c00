@@ -9,6 +9,7 @@ services:
       CITECHECK_QUOTE_DIR: /data/quotes
       CITECHECK_MAX_EVENT_BYTES: "4096"
       CITECHECK_MAX_QUOTE_BUFFER_BYTES: "8192"
+      CITECHECK_MAX_DRAFT_BUFFER_BYTES: "8192"
     volumes:
       - ./data/textbook:/data/textbook:ro
       - quote-data:/data/quotes

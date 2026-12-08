@@ -15,6 +15,8 @@ class Settings:
     max_event_bytes: int = 4 * 1024
     # 单条引文在内存中允许暂存的最大 UTF-8 字节数
     max_quote_buffer_bytes: int = 8 * 1024
+    # /draft 的正文原文 + 待交稿件两个内存缓冲合计上限（UTF-8 字节）
+    max_draft_buffer_bytes: int = 8 * 1024
     # 逐字符比对时的读盘块大小
     compare_chunk_bytes: int = 4 * 1024
 
@@ -29,5 +31,8 @@ def get_settings() -> Settings:
         max_event_bytes=int(os.environ.get("CITECHECK_MAX_EVENT_BYTES", 4 * 1024)),
         max_quote_buffer_bytes=int(
             os.environ.get("CITECHECK_MAX_QUOTE_BUFFER_BYTES", 8 * 1024)
+        ),
+        max_draft_buffer_bytes=int(
+            os.environ.get("CITECHECK_MAX_DRAFT_BUFFER_BYTES", 8 * 1024)
         ),
     )
